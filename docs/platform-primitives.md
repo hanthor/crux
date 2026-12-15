@@ -201,6 +201,13 @@ enforcement point behind R14 and R17.
 
 ### 4.11 Surfaces
 
+- **R53.** The platform MUST supply the agent-side surface a contributor agent
+  needs when it works for a hive through the ClankeR relay: the task-scoped,
+  read-only tool surface, credential-free sandboxing, and durable work
+  delivery (R16, R17, R35, R38). Relay policy stays in Hive: claims and holds,
+  the `clanker-requested` labeling, and reporter-trust rules. The platform MUST
+  NOT require Hive to move that policy into it, and MUST NOT change it.
+
 - **R37.** The runtime MUST be reachable three ways with the same semantics: a
   Go interface (`crux.Runtime`), the `crux` command (run, ps, logs, kick,
   stop, serve) and an HTTP+JSON API with a live event stream (`api`, `serve`,
@@ -267,7 +274,7 @@ attach the logs. It passes only when:
 
 ## 7. Evidence and review
 
-- The candidate's author fills in a table of R1 to R52 with a link per row.
+- The candidate's author fills in a table of R1 to R53 with a link per row.
 - A Hive maintainer reviews each link and marks it met or unmet in the
   proposal. Unmet rows are listed in the decision.
 - The evidence and the decision are kept with the proposal.
