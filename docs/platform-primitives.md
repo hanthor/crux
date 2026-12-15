@@ -110,6 +110,44 @@ quietly dropping the clause.
   record, and MUST support an audited restart. After a disconnect the driver
   MUST be able to ask for the record before acting.
 
+### 4.6A MITM proxy and traffic policy
+
+All agent network traffic passes through a Crux proxy that intercepts TLS, so
+the platform, and not the agent, decides what is allowed. This is the main
+enforcement point behind R14 and R17.
+
+- **R43.** The platform MUST intercept agent traffic by TLS interception
+  (CA-signed per host, SNI-aware, with trust handled for GitHub Enterprise) and
+  MUST apply policy to each request, not only to each connection.
+- **R44.** Request policy MUST be deny by default. Unknown method and path
+  combinations on an inspected host are refused. The policy is keyed on method
+  and path, GraphQL operation name and the agent's permission mode (R14), with
+  capability grants as an explicit exception.
+- **R45.** GraphQL MUST be inspected by mutation, for GitHub and Linear, so an
+  agent cannot reach a write the REST rules deny. An unknown mutation MUST
+  NOT be permitted.
+- **R46.** The proxy MUST know which agent each connection belongs to (process
+  and uid identity) and MUST apply that agent's repo scope, repo pause,
+  auto-merge setting and per-repo autonomy level.
+- **R47.** Write surfaces MUST be enforced: writes to issues, PRs, reviews,
+  comments and merges are limited to what the lane may do, with write counters
+  and a guard on lane writes (`write_surface_enforce`, `lane_write_guard`,
+  `write_counters`).
+- **R48.** Outbound content MUST be checked before it leaves: prose rules,
+  slash commands, commit trailers and sign-off (DCO), and a check that a push
+  targets an allowed repo and PR.
+- **R49.** The proxy MUST carry inference traffic as well: model routing,
+  authentication injection, budget, context window, refusal and resilience
+  handling, usage accounting, and translation between provider wire formats
+  (for example Anthropic and Copilot), without exposing the key to the agent.
+- **R50.** Every refusal MUST say why in terms the agent can act on
+  (`denial_message`), and every violation and tunnelled egress MUST be written
+  to the audit record (R26).
+- **R51.** Egress MUST be redirected to the proxy and plain, non-intercepted
+  forwarding MUST be guarded, so an agent cannot go around it (R28).
+- **R52.** The policy MUST be extensible to other forges (GitLab, Gitea,
+  Forgejo) and trackers without changing the deny-by-default posture.
+
 ### 4.7 Health and observation
 
 - **R22.** Supervision MUST be a reconciler that observes the truth (the
@@ -181,7 +219,7 @@ quietly dropping the clause.
   `defs`, `effectledger`, `egressmark`, `gate`, `gates`, `gitidentity`,
   `hivecap`, `inference`, `inferencehealth`, `issueshape`, `jev`,
   `jsonextract`, `keystore`, `kubejob`, `lanes`, `logread`, `outputschema`,
-  `paneclass`, `podlint`, `posture`, `proxy`, `pushbroker`, `runs`,
+  `paneclass`, `podlint`, `posture`, `proxy` (every policy file), `pushbroker`, `runs`,
   `runstate`, `runtime`, `sandbox`, `serve`, `sessiontaint`, `sharedfile`,
   `signals`, `skillreg`, `taskmcp`, `telemetry`, `toolapprove`,
   `trajectory`, `upstreamproxy`, `watchdog`, and the backends `claude`,
@@ -229,7 +267,7 @@ attach the logs. It passes only when:
 
 ## 7. Evidence and review
 
-- The candidate's author fills in a table of R1 to R42 with a link per row.
+- The candidate's author fills in a table of R1 to R52 with a link per row.
 - A Hive maintainer reviews each link and marks it met or unmet in the
   proposal. Unmet rows are listed in the decision.
 - The evidence and the decision are kept with the proposal.
