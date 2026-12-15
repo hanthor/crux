@@ -24,6 +24,64 @@ Hive's behavior breaks without these.
 | 7 | Human gates | A recorded human decision before work continues. |
 | 8 | Records and replay | Command log, turn signals, a saved run record, an audited restart. After a disconnect the driver asks for the record before acting. |
 
+## How each primitive behaves
+
+The one-line table above hides the details that make Hive work. These are the
+behaviors a replacement platform has to match, taken from the delivery path in
+`agent/manager_kick.go` and the agent definition spec.
+
+### Clearing context on every run
+
+- `clear_on_kick` is on by default. Before each kick Crux sends `/clear` to the
+  agent's CLI, so a run never starts from the last run's conversation.
+- The order is fixed: drain the CLI's own persistent memory into draft
+  knowledge entries, wipe that store, then send `/clear`, then type the prompt.
+  The CLI's hidden memory is therefore reviewed, scoped and expiring instead of
+  silently carrying over.
+- A resume kick skips the clear, because it continues prior work (for example
+  after CI finishes on a PR).
+- Context lives with the project instead: the repository, its `AGENTS.md`, the
+  issue and PR state, and the knowledge store. An agent that goes wrong has no
+  history to build on, which is why a clean restart is the recovery path.
+
+### Templated prompts
+
+- Each agent names a `kick_template`. Crux fills it per kick with live values
+  such as `${PR_LIST}` and `${ISSUE_LIST}`, and exports `HIVE_REPO` and
+  `HIVE_REPOS` into the agent's environment so a template can say
+  `gh ... --repo "$HIVE_REPO"`.
+- The repo scope is added to the kick as prompt text only. It authorizes repos
+  and does not clone them.
+- `AGENTS.md` at the repo root (closest file wins for nested directories) and
+  named skills (`## Skill: <name>` sections or `skills/<name>.md`) are turned
+  into text that is prepended to the kick.
+- Backend-specific suffixes are added at delivery, where the real backend is
+  known. Weak inference-backend models get an action-forcing block so they run
+  tools rather than reply with a plan; commercial CLIs do not.
+- Large prompts are typed in chunks with the manager lock released between
+  chunks, so a 350-PR kick does not freeze the rest of the runtime.
+
+### Driving a real CLI
+
+- Agents run in tmux sessions, one per agent. Crux sends keys, so it works with
+  CLIs that have no API: it checks the prompt is ready, clears pending input,
+  types the kick, and submits it. Text and Enter are always separate calls.
+- Delivery is exclusive per pane. A second kick for the same agent is refused
+  while one is still being typed, and a restart mid-send abandons the rest
+  rather than typing into a pane that now belongs to another run.
+- Each kick's scrollback is archived and cleared first, so every run has its own
+  log.
+
+### Agent definition
+
+- Fields: `backend`, `model`, `role`, `mode` (`ADVISORY`, `ISSUES_ONLY`,
+  `ISSUES_AND_PRS`, `ISSUES_PRS_MERGE`), `clear_on_kick`, `kick_template`,
+  `stale_timeout`, `restart_strategy`, `launch_cmd`, `agent_spec` (bring your
+  own agent), `channels` (what triggers it) and the ACMM `acmm_levels` it works
+  at.
+- `mode` is the permission ceiling: what the agent may do to issues, PRs and
+  merges. The platform has to enforce it, not only describe it.
+
 ## Should have
 
 - Observation: watchdog, trajectory, log scrubbing.
