@@ -36,7 +36,7 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 Crux is the reference implementation. Hive runs on it in production and the
 community's adoption was built on it. Where this contract and Crux differ, that
-is a defect in one of them and is fixed by change request (section 8), not by
+is a defect in one of them and is fixed by change request (section 9), not by
 quietly dropping the clause.
 
 ## 4. Requirements
@@ -234,7 +234,7 @@ enforcement point behind R14 and R17.
   with a reason a Hive maintainer accepts. A package left unmarked is unmet.
 - **R42.** Anything Hive relies on that is missing from this list is still
   bound by this contract once found. Finding it later does not release the
-  candidate, and the list is amended by section 8.
+  candidate, and the list is amended by section 9.
 
 ### 4.13 Should have
 
@@ -272,14 +272,28 @@ attach the logs. It passes only when:
 5. the run record can be replayed after a disconnect (R21).
 6. the audit record shows each action with its hash chain intact (R26).
 
-## 7. Evidence and review
+## 7. Pilot and continuity
+
+- **Pilot.** The preferred way to show conformance is a pilot: the candidate
+  runs one agent through the acceptance test (section 6) alongside Crux, in a
+  real repository, with logs attached. A pilot does not change what runs in
+  production.
+- **Result.** A pilot that meets every MUST is a basis to discuss adoption. A
+  pilot that does not is recorded against the requirements it missed.
+- **Interface.** Hive depends on `crux.Runtime` only (section 5). A candidate
+  is adopted behind that interface, or not at all.
+- **Continuity.** Crux stays available under hivecommons while this contract is
+  in force. A community that adopted Hive on Crux can keep running on it, and
+  any move happens in the open, with its evidence, and not by default.
+
+## 8. Evidence and review
 
 - The candidate's author fills in a table of R1 to R53 with a link per row.
 - A Hive maintainer reviews each link and marks it met or unmet in the
   proposal. Unmet rows are listed in the decision.
 - The evidence and the decision are kept with the proposal.
 
-## 8. Changing this contract
+## 9. Changing this contract
 
 - Changes are made by pull request to this file, reviewed by Hive Commons
   maintainers.
@@ -289,7 +303,7 @@ attach the logs. It passes only when:
   and is relied on.
 - The version number at the top changes with every merged change.
 
-## 9. Sources
+## 10. Sources
 
 - Delivery path: `agent/manager_kick.go` in this repository.
 - Agent definition: `AGENT-DEFINITION.md` in
