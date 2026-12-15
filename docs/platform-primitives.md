@@ -110,13 +110,93 @@ quietly dropping the clause.
   record, and MUST support an audited restart. After a disconnect the driver
   MUST be able to ask for the record before acting.
 
-### 4.7 Should have
+### 4.7 Supervision and health (additions)
 
-- **S1.** Observation: stall watchdog, trajectory, log scrubbing.
-- **S2.** Durable work lanes with claimable delivery and fenced receipts.
+- **R22.** Supervision MUST be a reconciler that observes the truth (the
+  terminal pane, the credential source, production evidence) and not only a
+  process check, and MUST classify a pane as working, idle, login required or
+  failed (`watchdog`, `paneclass`).
+- **R23.** A second-model trajectory review MUST be possible: read a running
+  agent's recent transcript and judge whether its actions still serve its
+  assignment (`trajectory`).
+- **R24.** Each agent's memory and CPU MUST be bounded, so one heavy run hits
+  its own limit and not the whole host (`agentlimits`).
+
+### 4.8 Inference
+
+- **R25.** The platform MUST route and authenticate inference per agent
+  across gateways (LiteLLM, watsonx with IAM token exchange, OpenRouter,
+  direct provider CLIs), and MUST track the current failing precondition per
+  gateway (DNS, connect, 5xx, auth, budget) (`inference`, `inferencehealth`).
+
+### 4.9 Security and audit
+
+- **R26.** Every action MUST be written to an append-only, tamper-evident
+  record (sequence number, previous hash, own hash) (`audit`).
+- **R27.** External writes MUST be recorded before and after they happen, so a
+  crash or retry can tell what actually took place (`effectledger`).
+- **R28.** Egress MUST be controllable: forced egress with an exempt mark for
+  the host's own traffic, and chaining through a corporate forward proxy
+  (`egressmark`, `upstreamproxy`).
+- **R29.** The platform MUST check the containment it assumes (no new
+  privileges, dropped capabilities, seccomp, read-only root) and report gaps,
+  and MUST lint generated pod specs (`posture`, `podlint`).
+- **R30.** Secrets collected at runtime MUST be encrypted at rest behind one
+  provider interface, and shared credential files MUST be replaced safely in
+  directories other users can write (`keystore`, `sharedfile`).
+- **R31.** Git identity MUST be scoped per lane (`gitidentity`).
+- **R32.** The platform MUST observe session taint (which coarse labels a
+  session has seen) and keep an authorization decision point seam, at least
+  in shadow mode (`sessiontaint`, `authz`).
+- **R33.** Agent-authored issue and comment content MUST be validated for
+  shape before it leaves the host (`issueshape`).
+
+### 4.10 Extension points
+
+- **R34.** Skills MUST be named, versioned and shareable, with a bring-your-own
+  agent contract (`skillreg`, `agentsmd`).
+- **R35.** The platform MUST expose a read-only, task-scoped tool surface to
+  contributor agents (`taskmcp`) and support typed-decision tools and advisor
+  hooks installed into the agent CLI (`jev`, `advisorhook`).
+- **R36.** Agent text output MUST be parseable into typed items (tables,
+  lists, issue-create commands) (`agentparse`).
+
+### 4.11 Surfaces
+
+- **R37.** The runtime MUST be reachable three ways with the same semantics: a
+  Go interface (`crux.Runtime`), the `crux` command (run, ps, logs, kick,
+  stop, serve) and an HTTP+JSON API with a live event stream (`api`, `serve`,
+  `cli`).
+- **R38.** Durable, forge-neutral events and work lanes MUST survive restarts
+  with claimable delivery and fenced receipts (`lanes`).
+- **R39.** Operators without a shell on the host MUST be able to read the
+  runtime's logs through a fixed, bounded, filtered interface (`logread`).
+- **R40.** The runtime MUST emit OpenTelemetry spans and kick metrics.
+
+### 4.12 Completeness
+
+- **R41.** A candidate MUST supply, before review, an inventory of every Crux
+  package (`agent`, `agentlimits`, `agentmode`, `agentparse`, `agentsmd`,
+  `agentstep`, `api`, `audit`, `authz`, `checkout`, `cli`, `cmdlog`, `config`,
+  `defs`, `effectledger`, `egressmark`, `gate`, `gates`, `gitidentity`,
+  `hivecap`, `inference`, `inferencehealth`, `issueshape`, `jev`,
+  `jsonextract`, `keystore`, `kubejob`, `lanes`, `logread`, `outputschema`,
+  `paneclass`, `podlint`, `posture`, `proxy`, `pushbroker`, `runs`,
+  `runstate`, `runtime`, `sandbox`, `serve`, `sessiontaint`, `sharedfile`,
+  `signals`, `skillreg`, `taskmcp`, `telemetry`, `toolapprove`,
+  `trajectory`, `upstreamproxy`, `watchdog`, and the backends `claude`,
+  `cline`, `openrouter`, `watsonx`) marked provided, replaced, or not needed,
+  with a reason a Hive maintainer accepts. A package left unmarked is unmet.
+- **R42.** Anything Hive relies on that is missing from this list is still
+  bound by this contract once found. Finding it later does not release the
+  candidate, and the list is amended by section 8.
+
+### 4.13 Should have
+
+- **S1.** Log scrubbing of secrets from archived logs (`logscrub`).
 - **S3.** A callback contract for scoped tokens and credentials served by the
   host.
-- **S4.** OpenTelemetry spans and metrics.
+- **S4.** Support for additional agent CLIs beyond the current set.
 
 ## 5. Layering
 
@@ -145,10 +225,11 @@ attach the logs. It passes only when:
 3. the agent holds no credentials at any point (R17);
 4. the output is schema-validated (R19);
 5. the run record can be replayed after a disconnect (R21).
+6. the audit record shows each action with its hash chain intact (R26).
 
 ## 7. Evidence and review
 
-- The candidate's author fills in a table of R1 to R21 with a link per row.
+- The candidate's author fills in a table of R1 to R42 with a link per row.
 - A Hive maintainer reviews each link and marks it met or unmet in the
   proposal. Unmet rows are listed in the decision.
 - The evidence and the decision are kept with the proposal.
