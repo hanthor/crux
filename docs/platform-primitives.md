@@ -110,7 +110,7 @@ quietly dropping the clause.
   record, and MUST support an audited restart. After a disconnect the driver
   MUST be able to ask for the record before acting.
 
-### 4.7 Supervision and health (additions)
+### 4.7 Health and observation
 
 - **R22.** Supervision MUST be a reconciler that observes the truth (the
   terminal pane, the credential source, production evidence) and not only a
