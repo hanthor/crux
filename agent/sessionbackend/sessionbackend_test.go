@@ -68,6 +68,82 @@ func conformance(t *testing.T, b Backend) {
 	if err := s.Kill(); err != nil {
 		t.Fatalf("Kill: %v", err)
 	}
+	conformAltScreenBracketedPaste(t, b)
+	conformExitRetained(t, b)
+	conformScrubbedEnv(t, b)
+}
+
+// spawnIdle spawns argv and waits for its first quiet period.
+func spawnIdle(t *testing.T, b Backend, opts SpawnOptions) Session {
+	t.Helper()
+	s, err := b.Spawn(opts)
+	if err != nil {
+		t.Fatalf("Spawn %s: %v", opts.ID, err)
+	}
+	t.Cleanup(func() { _ = s.Kill() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.WaitIdle(ctx, 300*time.Millisecond); err != nil {
+		t.Fatalf("WaitIdle %s: %v", opts.ID, err)
+	}
+	return s
+}
+
+// An app on the alternate screen that enabled DECSET 2004 (as agent TUIs
+// do): Capture shows the alt screen, and Send arrives bracketed. ESC is
+// mapped to '!' so the received markers are visible in the capture.
+func conformAltScreenBracketedPaste(t *testing.T, b Backend) {
+	t.Helper()
+	s := spawnIdle(t, b, SpawnOptions{ID: "conformance-alt", Argv: []string{"sh", "-c",
+		"printf '\\033[?1049h\\033[?2004halt-screen-up\\n'; IFS= read -r line; " +
+			"printf 'got:%s\\n' \"$line\" | tr '\\033' '!'; sleep 30"}})
+	out, err := s.Capture()
+	if err != nil || !strings.Contains(out, "alt-screen-up") {
+		t.Fatalf("alt-screen Capture = %q, %v; want alt-screen-up", out, err)
+	}
+	if err := s.Send("ping"); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := s.SendKeys("Enter"); err != nil {
+		t.Fatalf("SendKeys: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.WaitIdle(ctx, 300*time.Millisecond); err != nil {
+		t.Fatalf("WaitIdle after send: %v", err)
+	}
+	out, _ = s.Capture()
+	if !strings.Contains(out, "got:![200~ping![201~") {
+		t.Fatalf("Capture after bracketed send = %q; want got:![200~ping![201~", out)
+	}
+}
+
+// A command that exits at once stays capturable: the session must not
+// vanish before its retention is in place.
+func conformExitRetained(t *testing.T, b Backend) {
+	t.Helper()
+	s := spawnIdle(t, b, SpawnOptions{ID: "conformance-exit", Argv: []string{"sh", "-c", "printf 'fast-exit-out\\n'"}})
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.Exited() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	out, err := s.Capture()
+	if err != nil || !strings.Contains(out, "fast-exit-out") {
+		t.Fatalf("Capture after exit = %q, %v; want fast-exit-out retained", out, err)
+	}
+}
+
+// The session sees the allowlisted base env plus the caller's pairs,
+// never the supervisor's other variables.
+func conformScrubbedEnv(t *testing.T, b Backend) {
+	t.Helper()
+	t.Setenv("CRUX_SB_SECRET", "leaked")
+	s := spawnIdle(t, b, SpawnOptions{ID: "conformance-env", Env: []string{"CRUX_SB_EXTRA=passed"},
+		Argv: []string{"sh", "-c", "printf 'secret=[%s] extra=[%s]\\n' \"$CRUX_SB_SECRET\" \"$CRUX_SB_EXTRA\"; sleep 30"}})
+	out, _ := s.Capture()
+	if !strings.Contains(out, "secret=[] extra=[passed]") {
+		t.Fatalf("session env capture = %q; want secret=[] extra=[passed]", out)
+	}
 }
 
 func TestTmuxConformance(t *testing.T) {
