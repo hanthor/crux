@@ -86,14 +86,6 @@ func (s *tmuxSession) Capture() (string, error) {
 	return string(out), nil
 }
 
-func (s *tmuxSession) bracketedPaste() bool {
-	out, err := s.backend.cmd("display-message", "-t", s.id, "-p", "#{alternate_on}").Output()
-	_ = out
-	// tmux itself tracks DECSET 2004 and paste-buffer -p honours it;
-	// Send uses paste-buffer, so no manual gating is needed here.
-	return err == nil
-}
-
 func (s *tmuxSession) Send(text string) error {
 	// load-buffer + paste-buffer -p: tmux wraps in bracketed-paste
 	// markers only when the pane application enabled DECSET 2004.
