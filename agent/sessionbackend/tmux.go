@@ -91,6 +91,11 @@ func (b *TmuxBackend) Spawn(opts SpawnOptions) (Session, error) {
 	// backend.
 	args = append(args, "--")
 	args = append(args, opts.Argv...)
+	if opts.PipeCommand != "" {
+		// Same command list as new-session, so the pipe is open before the
+		// server reads the pane's first output.
+		args = append(args, ";", "pipe-pane", "-t", exact(id), tmuxLiteral(opts.PipeCommand))
+	}
 	if out, err := b.cmd(args...).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("tmux new-session: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -100,7 +105,7 @@ func (b *TmuxBackend) Spawn(opts SpawnOptions) (Session, error) {
 func (s *tmuxSession) ID() string { return s.id }
 
 func (s *tmuxSession) Capture() (string, error) {
-	out, err := s.backend.cmd("capture-pane", "-t", s.id, "-p", "-J", "-S", "-5000").Output()
+	out, err := s.backend.cmd("capture-pane", "-t", exact(s.id), "-p", "-J", "-S", "-5000").Output()
 	if err != nil {
 		return "", fmt.Errorf("tmux capture-pane: %w", err)
 	}
@@ -129,19 +134,80 @@ func (s *tmuxSession) Send(text string) error {
 	if out, err := s.backend.cmd("load-buffer", "-b", buf, filepath.Clean(f.Name())).CombinedOutput(); err != nil {
 		return fmt.Errorf("tmux load-buffer: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := s.backend.cmd("paste-buffer", "-b", buf, "-t", s.id, "-p", "-d").CombinedOutput(); err != nil {
+	if out, err := s.backend.cmd("paste-buffer", "-b", buf, "-t", exact(s.id), "-p", "-d").CombinedOutput(); err != nil {
 		return fmt.Errorf("tmux paste-buffer: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
+// exact targets one session by its full name; a bare -t matches prefixes.
+func exact(id string) string { return "=" + id + ":" }
+
+// tmuxLiteral escapes a pipe-pane command, which tmux expands as a format
+// and through strftime before running it.
+func tmuxLiteral(command string) string {
+	command = strings.ReplaceAll(command, "%", "%%")
+	command = strings.ReplaceAll(command, "#", "##")
+	// tmux keeps runs of # before '[' as style syntax.
+	return tmuxArg(strings.ReplaceAll(command, "##[", "#{l:#[}"))
+}
+
+// tmuxArg protects a trailing ';', which tmux takes as a command separator.
+func tmuxArg(arg string) string {
+	if strings.HasSuffix(arg, ";") {
+		return arg[:len(arg)-1] + "\\;"
+	}
+	return arg
+}
+
+func (s *tmuxSession) run(args ...string) error {
+	if out, err := s.backend.cmd(args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("tmux %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (s *tmuxSession) Screen() (string, error) {
+	out, err := s.backend.cmd("capture-pane", "-t", exact(s.id), "-p").Output()
+	if err != nil {
+		return "", fmt.Errorf("tmux capture-pane: %w", err)
+	}
+	return string(out), nil
+}
+
+func (s *tmuxSession) Type(text string) error {
+	return s.run("send-keys", "-l", "-t", exact(s.id), "--", tmuxArg(text))
+}
+
 func (s *tmuxSession) SendKeys(keys ...string) error {
-	args := append([]string{"send-keys", "-t", s.id}, keys...)
-	return s.backend.cmd(args...).Run()
+	args := []string{"send-keys", "-t", exact(s.id), "--"}
+	for _, k := range keys {
+		args = append(args, tmuxArg(k))
+	}
+	return s.run(args...)
+}
+
+func (s *tmuxSession) Pipe(command string) error {
+	if command == "" {
+		return s.run("pipe-pane", "-t", exact(s.id))
+	}
+	return s.run("pipe-pane", "-t", exact(s.id), tmuxLiteral(command))
+}
+
+func (s *tmuxSession) Piped() bool {
+	out, err := s.backend.cmd("list-panes", "-t", exact(s.id), "-F", "#{pane_pipe}").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "1"
+}
+
+func (s *tmuxSession) Resize(cols, rows int) error {
+	if err := checkSize(cols, rows); err != nil {
+		return err
+	}
+	return s.run("resize-window", "-t", exact(s.id), "-x", fmt.Sprint(cols), "-y", fmt.Sprint(rows))
 }
 
 func (s *tmuxSession) Exited() bool {
-	out, err := s.backend.cmd("list-panes", "-t", s.id, "-F", "#{pane_dead}").Output()
+	out, err := s.backend.cmd("list-panes", "-t", exact(s.id), "-F", "#{pane_dead}").Output()
 	return err != nil || strings.TrimSpace(string(out)) == "1"
 }
 
@@ -168,6 +234,6 @@ func (s *tmuxSession) WaitIdle(ctx context.Context, idleFor time.Duration) error
 }
 
 func (s *tmuxSession) Kill() error {
-	_ = s.backend.cmd("kill-session", "-t", s.id).Run()
+	_ = s.backend.cmd("kill-session", "-t", exact(s.id)).Run()
 	return nil
 }

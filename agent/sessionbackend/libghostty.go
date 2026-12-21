@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,84 +25,246 @@ import (
 // marginal, 65 µs capture vs ~5 ms tmux CLI, measured 2026-12-18).
 //
 // Restart survival: unlike tmux, the PTY master dies with this process.
-// The mitigation is shared-supervisor + task retry (the host re-queues
-// the agent's task); a dtach-style shim is the fallback if retry is not
-// enough. tmux stays the default until A/B proves the switch.
+// A session that must outlive its creator runs under its own
+// cmd/crux-session host; in-process callers rely on task retry. tmux
+// stays the default until A/B proves the switch.
 type LibghosttyBackend struct{ seq atomic.Int64 }
 
 func NewLibghostty() (Backend, error) { return &LibghosttyBackend{}, nil }
 
 func (b *LibghosttyBackend) Kind() Kind { return KindLibghostty }
 
+// Scrollback limits. The line count matches the tmux backend's
+// history-limit; the byte cap bounds sessions with heavily styled output.
+const (
+	scrollbackLines = 50000
+	scrollbackBytes = 64 << 20
+)
+
+const (
+	inputTimeout = 5 * time.Second
+	// drainTimeout bounds how long an exited session waits for output still
+	// in the PTY; a background child holding the terminal must not keep it
+	// "running".
+	drainTimeout = 500 * time.Millisecond
+)
+
 type ghosttySession struct {
-	id     string
-	cmd    *exec.Cmd
-	ptmx   *os.File
-	term   *libghostty.Terminal
-	mu     sync.Mutex
-	lastAt time.Time
-	exited bool
-	closed bool
+	id   string
+	cmd  *exec.Cmd
+	ptmx *os.File
+	term *libghostty.Terminal
+
+	// inputMu orders writes to the PTY. It is separate from mu because a
+	// write blocks while the application is not reading, and the
+	// application may be blocked on output that only readLoop (which needs
+	// mu) can take.
+	inputMu sync.Mutex
+	replies chan []byte // terminal query answers, written by replyLoop
+
+	mu       sync.Mutex // guards everything below, and term
+	pending  []byte     // query answers produced by the current term.Write
+	lastAt   time.Time
+	exited   bool
+	closed   bool
+	eof      bool // the PTY has no more output
+	pipe     *outputPipe
+	watchers map[chan struct{}]struct{} // attached clients to wake on change
 }
 
 func (b *LibghosttyBackend) Spawn(opts SpawnOptions) (Session, error) {
 	if err := opts.defaults(); err != nil {
 		return nil, err
 	}
-	term, err := libghostty.NewTerminal(libghostty.WithSize(uint16(opts.Cols), uint16(opts.Rows)))
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.Command(opts.Argv[0], opts.Argv[1:]...)
-	cmd.Dir = opts.Dir
-	cmd.Env = scrubbedEnv(opts.Env)
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(opts.Rows), Cols: uint16(opts.Cols)})
-	if err != nil {
-		term.Close()
-		return nil, err
-	}
 	id := opts.ID
 	if id == "" {
 		id = fmt.Sprintf("s%d", b.seq.Add(1))
 	}
-	s := &ghosttySession{id: id, cmd: cmd, ptmx: ptmx, term: term, lastAt: time.Now()}
-	go func() {
-		buf := make([]byte, 32768)
-		for {
-			n, err := ptmx.Read(buf)
-			if n > 0 {
-				s.mu.Lock()
-				if !s.closed {
-					term.Write(buf[:n])
-					s.lastAt = time.Now()
-				}
-				s.mu.Unlock()
-			}
-			if err != nil {
-				return
-			}
+	s := &ghosttySession{
+		id:       id,
+		replies:  make(chan []byte, 256),
+		lastAt:   time.Now(),
+		watchers: map[chan struct{}]struct{}{},
+	}
+	term, err := libghostty.NewTerminal(
+		libghostty.WithSize(uint16(opts.Cols), uint16(opts.Rows)),
+		libghostty.WithMaxScrollbackLines(scrollbackLines),
+		libghostty.WithMaxScrollbackBytes(scrollbackBytes),
+		// Without this, cursor position, device attribute and mode queries
+		// go unanswered and TUIs that wait for the reply stall at startup.
+		// Called inside term.Write, so mu is held.
+		libghostty.WithWritePty(func(_ *libghostty.Terminal, data []byte) {
+			s.pending = append(s.pending, data...)
+		}),
+	)
+	if err != nil {
+		return nil, err
+	}
+	s.term = term
+	if opts.PipeCommand != "" {
+		if s.pipe, err = startPipe(opts.PipeCommand); err != nil {
+			term.Close()
+			return nil, fmt.Errorf("pipe command: %w", err)
 		}
-	}()
+	}
+	s.cmd = exec.Command(opts.Argv[0], opts.Argv[1:]...)
+	s.cmd.Dir = opts.Dir
+	s.cmd.Env = scrubbedEnv(opts.Env)
+	s.ptmx, err = pty.StartWithSize(s.cmd, &pty.Winsize{Rows: uint16(opts.Rows), Cols: uint16(opts.Cols)})
+	if err != nil {
+		if s.pipe != nil {
+			s.pipe.close()
+		}
+		term.Close()
+		return nil, err
+	}
+	if err := setNonblock(s.ptmx); err != nil {
+		_ = s.cmd.Process.Kill()
+		_ = s.cmd.Wait()
+		s.ptmx.Close()
+		if s.pipe != nil {
+			s.pipe.close()
+		}
+		term.Close()
+		return nil, err
+	}
+	drained := make(chan struct{})
+	go s.readLoop(drained)
+	go s.replyLoop(drained)
 	go func() {
-		_ = cmd.Wait()
+		_ = s.cmd.Wait()
+		// Output printed just before the exit may still be in the PTY.
+		select {
+		case <-drained:
+		case <-time.After(drainTimeout):
+		}
 		s.mu.Lock()
 		s.exited = true
+		s.wake()
 		s.mu.Unlock()
 	}()
 	return s, nil
 }
 
+// setNonblock makes write deadlines and Close work on the PTY. It is opened
+// in blocking mode, where Go accepts a deadline but write(2) ignores it: a
+// send to an application that stopped reading would hang forever.
+func setNonblock(f *os.File) error {
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var setErr error
+	if err := conn.Control(func(fd uintptr) { setErr = syscall.SetNonblock(int(fd), true) }); err != nil {
+		return err
+	}
+	return setErr
+}
+
+func (s *ghosttySession) readLoop(drained chan struct{}) {
+	defer close(drained)
+	buf := make([]byte, 32768)
+	for {
+		n, err := s.ptmx.Read(buf)
+		s.mu.Lock()
+		if n > 0 && !s.closed {
+			_, _ = s.term.Write(buf[:n])
+			s.lastAt = time.Now()
+			if s.pipe != nil {
+				s.pipe.write(buf[:n])
+			}
+			s.wake()
+		}
+		reply := s.pending
+		s.pending = nil
+		if err != nil {
+			s.eof = true
+			if s.pipe != nil {
+				s.pipe.close()
+			}
+		}
+		s.mu.Unlock()
+		if len(reply) > 0 {
+			select {
+			case s.replies <- reply:
+			default: // the application asks but never reads; do not stall
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// replyLoop writes query answers off the read path, so an application that
+// is not reading its input cannot stop its output from being drained.
+func (s *ghosttySession) replyLoop(drained <-chan struct{}) {
+	for {
+		select {
+		case b := <-s.replies:
+			_ = s.writePty(b)
+		case <-drained:
+			return
+		}
+	}
+}
+
+// wake marks the screen changed for attached clients. mu is held.
+func (s *ghosttySession) wake() {
+	for ch := range s.watchers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (s *ghosttySession) ID() string { return s.id }
+
+var errClosed = errors.New("session closed")
 
 func (s *ghosttySession) Capture() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return "", errors.New("session closed")
+		return "", errClosed
 	}
-	f, err := libghostty.NewFormatter(s.term,
+	return s.format(nil,
 		libghostty.WithFormatterFormat(libghostty.FormatterFormatPlain),
+		libghostty.WithFormatterUnwrap(true), // as tmux capture-pane -J
 		libghostty.WithFormatterTrim(true))
+}
+
+func (s *ghosttySession) Screen() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", errClosed
+	}
+	_, rows, err := s.size()
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for y := range rows {
+		line, err := s.row(y,
+			libghostty.WithFormatterFormat(libghostty.FormatterFormatPlain),
+			libghostty.WithFormatterTrim(true))
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
+}
+
+// format, size and row need mu held.
+func (s *ghosttySession) format(sel *libghostty.Selection, opts ...libghostty.FormatterOption) (string, error) {
+	if sel != nil {
+		opts = append(opts, libghostty.WithFormatterSelection(sel))
+	}
+	f, err := libghostty.NewFormatter(s.term, opts...)
 	if err != nil {
 		return "", err
 	}
@@ -109,21 +272,56 @@ func (s *ghosttySession) Capture() (string, error) {
 	return f.FormatString()
 }
 
-func (s *ghosttySession) writeInput(text string) error {
+func (s *ghosttySession) size() (cols, rows int, err error) {
+	c, err := s.term.Cols()
+	if err != nil {
+		return 0, 0, err
+	}
+	r, err := s.term.Rows()
+	return int(c), int(r), err
+}
+
+func (s *ghosttySession) row(y int, opts ...libghostty.FormatterOption) (string, error) {
+	cols, _, err := s.size()
+	if err != nil {
+		return "", err
+	}
+	start, err := s.term.GridRef(libghostty.Point{Tag: libghostty.PointTagActive, Y: uint32(y)})
+	if err != nil {
+		return "", err
+	}
+	end, err := s.term.GridRef(libghostty.Point{Tag: libghostty.PointTagActive, X: uint16(cols - 1), Y: uint32(y)})
+	if err != nil {
+		return "", err
+	}
+	out, err := s.format(&libghostty.Selection{Start: *start, End: *end}, opts...)
+	return strings.Trim(out, "\r\n"), err
+}
+
+// writeInput delivers user input. Input counts as activity: WaitIdle must
+// measure quiet from the write, or it returns before the reply is read.
+func (s *ghosttySession) writeInput(b []byte) error {
+	if err := s.writePty(b); err != nil {
+		return err
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.exited {
+	s.lastAt = time.Now()
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *ghosttySession) writePty(b []byte) error {
+	s.inputMu.Lock()
+	defer s.inputMu.Unlock()
+	s.mu.Lock()
+	done := s.closed || s.exited
+	s.mu.Unlock()
+	if done {
 		return errors.New("session exited or closed")
 	}
-	_ = s.ptmx.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, err := io.WriteString(s.ptmx, text)
+	_ = s.ptmx.SetWriteDeadline(time.Now().Add(inputTimeout))
+	_, err := s.ptmx.Write(b)
 	_ = s.ptmx.SetWriteDeadline(time.Time{})
-	if err == nil {
-		// Input is activity: WaitIdle must measure quiet from the write,
-		// not from the last output, or it returns before the reply (echo,
-		// the agent's answer) has been read back from the PTY.
-		s.lastAt = time.Now()
-	}
 	return err
 }
 
@@ -135,26 +333,279 @@ func (s *ghosttySession) Send(text string) error {
 		bracketed = err == nil && on
 	}
 	s.mu.Unlock()
-	return s.writeInput(encodePaste(text, bracketed))
+	return s.writeInput([]byte(encodePaste(text, bracketed)))
 }
 
-var keyBytes = map[string]string{
-	"Enter": "\r", "C-c": "\x03", "C-d": "\x04", "Escape": "\x1b",
-	"Tab": "\t", "BSpace": "\x7f", "Space": " ",
-	"Up": "\x1b[A", "Down": "\x1b[B", "Right": "\x1b[C", "Left": "\x1b[D",
-}
+func (s *ghosttySession) Type(text string) error { return s.writeInput([]byte(text)) }
 
 func (s *ghosttySession) SendKeys(keys ...string) error {
 	for _, k := range keys {
-		b, ok := keyBytes[k]
-		if !ok {
-			return fmt.Errorf("unsupported key %q", k)
+		b := []byte(k)
+		if spec, ok := parseKey(k); ok {
+			var err error
+			if b, err = s.encodeKey(spec); err != nil {
+				return fmt.Errorf("key %q: %w", k, err)
+			}
 		}
 		if err := s.writeInput(b); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+var ghosttyKeys = map[string]libghostty.Key{
+	"Enter": libghostty.KeyEnter, "Escape": libghostty.KeyEscape,
+	"Tab": libghostty.KeyTab, "BTab": libghostty.KeyTab,
+	"BSpace": libghostty.KeyBackspace, "Space": libghostty.KeySpace,
+	"Up": libghostty.KeyArrowUp, "Down": libghostty.KeyArrowDown,
+	"Left": libghostty.KeyArrowLeft, "Right": libghostty.KeyArrowRight,
+	"Home": libghostty.KeyHome, "End": libghostty.KeyEnd,
+	"PPage": libghostty.KeyPageUp, "NPage": libghostty.KeyPageDown,
+	"DC": libghostty.KeyDelete, "IC": libghostty.KeyInsert,
+	"F1": libghostty.KeyF1, "F2": libghostty.KeyF2, "F3": libghostty.KeyF3,
+	"F4": libghostty.KeyF4, "F5": libghostty.KeyF5, "F6": libghostty.KeyF6,
+	"F7": libghostty.KeyF7, "F8": libghostty.KeyF8, "F9": libghostty.KeyF9,
+	"F10": libghostty.KeyF10, "F11": libghostty.KeyF11, "F12": libghostty.KeyF12,
+}
+
+// encodeKey encodes a key for the modes the application has set (cursor key
+// mode, kitty keyboard protocol, ...).
+func (s *ghosttySession) encodeKey(k keySpec) ([]byte, error) {
+	if k.name == "" && !k.ctrl && !k.alt {
+		return []byte(string(k.char)), nil
+	}
+	key, mods := libghostty.KeyUnidentified, libghostty.Mods(0)
+	char := k.char
+	if k.name != "" {
+		key = ghosttyKeys[k.name]
+		if k.name == "BTab" {
+			mods |= libghostty.ModShift
+		}
+		if k.name == "Space" {
+			char = ' '
+		}
+	} else if char >= 'a' && char <= 'z' {
+		key = libghostty.KeyA + libghostty.Key(char-'a')
+	} else if k.ctrl && char >= 'A' && char <= 'Z' {
+		// tmux reads C-A as C-a.
+		char += 'a' - 'A'
+		key = libghostty.KeyA + libghostty.Key(char-'a')
+	} else {
+		// Punctuation depends on a keyboard layout; send what tmux sends.
+		var b []byte
+		if k.alt {
+			b = append(b, 0x1b)
+		}
+		if !k.ctrl {
+			return append(b, string(char)...), nil
+		}
+		if char == '?' {
+			return append(b, 0x7f), nil
+		}
+		if char < '@' || char > '_' {
+			return nil, errors.New("no control character")
+		}
+		return append(b, byte(char)&0x1f), nil
+	}
+	if k.ctrl {
+		mods |= libghostty.ModCtrl
+	}
+	if k.alt {
+		mods |= libghostty.ModAlt
+	}
+	if k.shift {
+		mods |= libghostty.ModShift
+	}
+	ev, err := libghostty.NewKeyEvent()
+	if err != nil {
+		return nil, err
+	}
+	defer ev.Close()
+	enc, err := libghostty.NewKeyEncoder()
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	err = errors.Join(ev.SetAction(libghostty.KeyActionPress), ev.SetKey(key), ev.SetMods(mods))
+	if char != 0 {
+		err = errors.Join(err, ev.SetUTF8(string(char)), ev.SetUnshiftedCodepoint(char))
+	}
+	s.mu.Lock()
+	if s.closed {
+		err = errClosed
+	}
+	if err == nil {
+		err = enc.SetFromTerminal(s.term)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return enc.Encode(ev)
+}
+
+func (s *ghosttySession) Pipe(command string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.eof {
+		return errors.New("session exited or closed")
+	}
+	if s.pipe != nil {
+		s.pipe.close()
+		s.pipe = nil
+	}
+	if command == "" {
+		return nil
+	}
+	p, err := startPipe(command)
+	if err != nil {
+		return err
+	}
+	s.pipe = p
+	return nil
+}
+
+func (s *ghosttySession) Piped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pipe != nil && s.pipe.open()
+}
+
+func (s *ghosttySession) Resize(cols, rows int) error {
+	if err := checkSize(cols, rows); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errClosed
+	}
+	if err := s.term.Resize(uint16(cols), uint16(rows), 0, 0); err != nil {
+		return err
+	}
+	s.wake()
+	return pty.Setsize(s.ptmx, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+}
+
+// attachModes are the application's input modes an attached terminal must
+// share, or it would encode pastes, arrows and mouse events differently.
+var attachModes = []libghostty.Mode{
+	libghostty.ModeCursorKeys, libghostty.ModeKeypadKeys,
+	libghostty.ModeBracketedPaste, libghostty.ModeFocusEvent,
+	libghostty.ModeMouseEventNormal, libghostty.ModeMouseEventButton,
+	libghostty.ModeMouseEventAny, libghostty.ModeMouseFormatSGR,
+}
+
+// frameInterval caps repaints of an attached client.
+const frameInterval = 30 * time.Millisecond
+
+// Attach paints the live screen on w until the session exits, w fails or
+// ctx ends. It repaints from the terminal state rather than relaying raw
+// output: relayed queries would make the client's terminal answer them too.
+func (s *ghosttySession) Attach(ctx context.Context, w io.Writer) error {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.watchers[ch] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.watchers, ch)
+		s.mu.Unlock()
+	}()
+	var v view
+	for {
+		s.mu.Lock()
+		done := s.exited || s.closed
+		var frame string
+		var err error
+		if !s.closed {
+			frame, err = s.paint(&v)
+		}
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if frame != "" {
+			if _, err := io.WriteString(w, frame); err != nil {
+				return err
+			}
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(frameInterval):
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+// view is what an attached client's terminal currently shows.
+type view struct {
+	cols   int
+	rows   []string
+	modes  map[libghostty.Mode]bool
+	cursor string
+}
+
+// paint returns the bytes that bring v up to date. mu is held.
+func (s *ghosttySession) paint(v *view) (string, error) {
+	cols, rows, err := s.size()
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	if v.modes == nil {
+		v.modes = map[libghostty.Mode]bool{}
+	}
+	for _, m := range attachModes {
+		on, err := s.term.Mode(m)
+		if err != nil {
+			return "", err
+		}
+		if on != v.modes[m] {
+			v.modes[m] = on
+			fmt.Fprintf(&b, "\x1b[?%d%c", m.Value(), map[bool]byte{true: 'h', false: 'l'}[on])
+		}
+	}
+	if len(v.rows) != rows || v.cols != cols {
+		b.WriteString("\x1b[0m\x1b[2J")
+		v.rows, v.cols, v.cursor = make([]string, rows), cols, ""
+	}
+	for y := range rows {
+		line, err := s.row(y,
+			libghostty.WithFormatterFormat(libghostty.FormatterFormatVT),
+			libghostty.WithFormatterExtras(libghostty.FormatterExtrasNone),
+			libghostty.WithFormatterTrim(false))
+		if err != nil {
+			return "", err
+		}
+		if line != v.rows[y] {
+			v.rows[y] = line
+			// Clear first: after a full-width line the cursor still sits on
+			// the last cell, which a trailing erase would wipe.
+			fmt.Fprintf(&b, "\x1b[%d;1H\x1b[0m\x1b[2K%s\x1b[0m", y+1, line)
+		}
+	}
+	x, errX := s.term.CursorX()
+	y, errY := s.term.CursorY()
+	visible, errV := s.term.CursorVisible()
+	if err := errors.Join(errX, errY, errV); err != nil {
+		return "", err
+	}
+	cursor := fmt.Sprintf("\x1b[%d;%dH\x1b[?25%c", y+1, x+1, map[bool]byte{true: 'h', false: 'l'}[visible])
+	if b.Len() == 0 && cursor == v.cursor {
+		return "", nil
+	}
+	v.cursor = cursor
+	return "\x1b[?2026h\x1b[?25l" + b.String() + cursor + "\x1b[?2026l", nil
 }
 
 func (s *ghosttySession) Exited() bool {
@@ -195,11 +646,19 @@ func (s *ghosttySession) Kill() error {
 		time.Sleep(10 * time.Millisecond)
 	}
 	s.mu.Lock()
+	pipe := s.pipe
 	if !s.closed {
 		s.closed = true
+		if pipe != nil {
+			pipe.close()
+		}
 		s.ptmx.Close()
 		s.term.Close()
+		s.wake()
 	}
 	s.mu.Unlock()
+	if pipe != nil {
+		pipe.waitFlushed(time.Second)
+	}
 	return nil
 }

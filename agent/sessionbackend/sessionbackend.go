@@ -38,6 +38,9 @@ type SpawnOptions struct {
 	Env  []string // extra KEY=VALUE pairs, appended to a scrubbed base env
 	Cols int      // terminal width; 0 = 120
 	Rows int      // terminal height; 0 = 40
+	// PipeCommand is run by sh -c with the session's raw output on its
+	// stdin, from the first byte the command prints. See Session.Pipe.
+	PipeCommand string
 }
 
 // Session is a live (or exited, retained for capture) agent session.
@@ -46,11 +49,25 @@ type Session interface {
 	// Capture returns the plain-text screen including scrollback where
 	// the backend retains it.
 	Capture() (string, error)
-	// Send types text verbatim, using bracketed paste only when the
-	// application enabled DECSET 2004.
+	// Screen returns only the visible screen, one line per terminal row
+	// (tmux capture-pane -p).
+	Screen() (string, error)
+	// Send pastes text, using bracketed paste only when the application
+	// enabled DECSET 2004. Like tmux paste-buffer, LF becomes CR.
 	Send(text string) error
-	// SendKeys sends named keys (Enter, C-c, Escape, ...).
+	// Type writes text byte for byte, never as a paste (tmux send-keys -l).
+	Type(text string) error
+	// SendKeys sends tmux key names (Enter, C-c, M-x, Escape, PPage, ...).
+	// Like tmux send-keys, an argument that names no key is typed as text.
 	SendKeys(keys ...string) error
+	// Pipe feeds everything the session prints from now on to the stdin of
+	// "sh -c command", replacing any earlier pipe; "" closes it (tmux
+	// pipe-pane). The pipe also closes when the session ends.
+	Pipe(command string) error
+	// Piped reports whether a pipe is open and its command still reading.
+	Piped() bool
+	// Resize changes the terminal size.
+	Resize(cols, rows int) error
 	// WaitIdle blocks until no output for idleFor, the session exits,
 	// or ctx ends.
 	WaitIdle(ctx context.Context, idleFor time.Duration) error
@@ -87,11 +104,18 @@ func New(name string) (Backend, error) {
 // enabled DECSET 2004; otherwise the markers would leak literally into
 // e.g. cat/shell/startup states (crux#202 finding). Embedded end-markers
 // are stripped so pasted text cannot break out of the paste.
+//
+// LF becomes CR, as in tmux paste-buffer: a raw-mode application reads CR
+// as the Enter key and LF as C-j.
 func encodePaste(text string, bracketed bool) string {
+	text = strings.ReplaceAll(text, "\n", "\r")
 	if !bracketed {
 		return text
 	}
-	text = strings.ReplaceAll(text, "\x1b[201~", "")
+	// Repeat: removing one marker can join its neighbours into another.
+	for strings.Contains(text, "\x1b[201~") {
+		text = strings.ReplaceAll(text, "\x1b[201~", "")
+	}
 	return "\x1b[200~" + text + "\x1b[201~"
 }
 
@@ -123,6 +147,16 @@ func (o *SpawnOptions) defaults() error {
 	}
 	if o.Rows == 0 {
 		o.Rows = 40
+	}
+	return checkSize(o.Cols, o.Rows)
+}
+
+// maxDim is the largest terminal dimension tmux accepts.
+const maxDim = 10000
+
+func checkSize(cols, rows int) error {
+	if cols < 1 || rows < 1 || cols > maxDim || rows > maxDim {
+		return fmt.Errorf("terminal size %dx%d out of range", cols, rows)
 	}
 	return nil
 }
