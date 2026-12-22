@@ -66,9 +66,9 @@ the merged adapter's source implies; no run has confirmed it.
 |---|---|---|
 | Session survives `kill -9` of the supervisor | yes | no: the PTY master dies with it |
 | Restarted supervisor can reach that session | **no** | no |
-| Cursor-position query (`ESC[6n`) is answered | yes | no: no `WithWritePty` handler is registered |
-| Wrapped lines are captured as one line | yes (`-J`) | no: `WithFormatterUnwrap` is not set |
-| 2000 rows of scrollback retained | yes | unknown: left at the library's default limit |
+| Cursor-position query (`ESC[6n`) is answered | yes | yes: `WithWritePty` queues the reply and `replyLoop` writes it back (`agent/sessionbackend/libghostty.go`) |
+| Wrapped lines are captured as one line | yes (`-J`) | yes: `Capture` formats with `WithFormatterUnwrap(true)` |
+| 2000 rows of scrollback retained | yes | yes: 50,000 lines / 64 MB, the same limit the tmux arm's `history-limit` sets |
 
 Two of these matter before any switch:
 
@@ -79,6 +79,9 @@ Two of these matter before any switch:
 - **Unanswered terminal queries can break real CLIs.** A TUI that waits for a
   reply may stall or exit at startup. The conformance suite does not cover
   this, so passing it does not show that a real CLI works on the backend.
+  The backend now answers cursor-position, device-attribute and mode queries
+  through `WithWritePty`, so this is no longer a difference between the arms;
+  only a run with a real CLI confirms it end to end.
 
 ## Results
 
