@@ -99,6 +99,14 @@ step 3 above), then runs `go build`/`go vet` with `-tags libghostty`
 and the shared conformance suite against the real backend, so the
 opt-in path cannot rot silently.
 
+Capture parity with tmux is part of that contract, not just a probe:
+the backend answers terminal queries (the write-pty callback queues DSR
+and mode replies and `replyLoop` writes them back to the PTY, so a TUI
+that waits for a cursor-position reply does not stall), rejoins
+soft-wrapped lines (`-J`), and retains 50000 lines like the tmux arm's
+`history-limit` (bounded also by a 64 MiB byte cap per session). The
+conformance suite asserts all three on both backends.
+
 ## pluk
 
 pluk works with sessions of either backend. libghostty sessions are reached
