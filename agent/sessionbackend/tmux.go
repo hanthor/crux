@@ -57,6 +57,9 @@ type tmuxSession struct {
 	lastAt  time.Time
 }
 
+// spawnTries bounds how often Spawn runs into an exiting server.
+const spawnTries = 5
+
 func (b *TmuxBackend) Spawn(opts SpawnOptions) (Session, error) {
 	if err := opts.defaults(); err != nil {
 		return nil, err
@@ -96,7 +99,18 @@ func (b *TmuxBackend) Spawn(opts SpawnOptions) (Session, error) {
 		// server reads the pane's first output.
 		args = append(args, ";", "pipe-pane", "-t", exact(id), tmuxLiteral(opts.PipeCommand))
 	}
-	if out, err := b.cmd(args...).CombinedOutput(); err != nil {
+	for try := 1; ; try++ {
+		out, err := b.cmd(args...).CombinedOutput()
+		if err == nil {
+			break
+		}
+		// A tmux server exits with its last session. A client that reaches
+		// it while it is exiting gets this error and no session; a new
+		// client starts a new server.
+		if try < spawnTries && strings.Contains(string(out), "server exited unexpectedly") {
+			time.Sleep(time.Duration(try) * 10 * time.Millisecond)
+			continue
+		}
 		return nil, fmt.Errorf("tmux new-session: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return &tmuxSession{backend: b, id: id, lastAt: time.Now()}, nil

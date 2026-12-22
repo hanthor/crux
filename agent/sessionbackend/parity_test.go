@@ -1,9 +1,11 @@
 package sessionbackend
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -61,6 +63,28 @@ func parity(t *testing.T, b Backend) {
 }
 
 func TestTmuxParity(t *testing.T) { parity(t, NewTmux()) }
+
+// The server exits with its last session; one spawned at that moment must
+// still start.
+func TestTmuxSpawnWhileServerExits(t *testing.T) {
+	b := NewTmux()
+	var wg sync.WaitGroup
+	for g := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 100 {
+				s, err := b.Spawn(SpawnOptions{ID: fmt.Sprintf("exit-%d-%d", g, i), Argv: []string{"sleep", "60"}})
+				if err != nil {
+					t.Errorf("Spawn: %v", err)
+					return
+				}
+				_ = s.Kill()
+			}
+		}()
+	}
+	wg.Wait()
+}
 
 func TestLibghosttyParity(t *testing.T) {
 	b, err := NewLibghostty()
