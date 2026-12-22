@@ -86,8 +86,10 @@ tmux default, libghostty-vt opt-in via `CRUX_SESSION_BACKEND=libghostty`
 and `-tags libghostty` (default builds refuse cleanly, so the native
 dependency never enters the default binary). Shared conformance tests
 cover capture, send with bracketed-paste gating, wait-idle and kill.
-The Manager still drives tmux directly — rewiring it onto the seam is
-the next step, after A/B on real harnesses. A/B so far: ~0.16 vs 0.21
+The Manager follows the same variable: it runs `crux-tmux`, which takes
+tmux's command line and keeps the sessions on this seam
+([crux-tmux.md](crux-tmux.md)). A/B on real harnesses is still open.
+A/B so far: ~0.16 vs 0.21
 MB/session marginal, 65 µs vs ~5 ms capture (table above).
 
 CI compiles the tagged backend on every change (crux#215): a dedicated

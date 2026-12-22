@@ -178,13 +178,22 @@ jobs:
           test "${version}" = "1.1.0"
       - name: go build -tags libghostty ./...
         run: PKG_CONFIG_PATH="${LGVT_PREFIX}/lib/pkgconfig" go build -tags libghostty ./...
-      - name: go vet -tags libghostty ./agent/sessionbackend/...
-        run: PKG_CONFIG_PATH="${LGVT_PREFIX}/lib/pkgconfig" go vet -tags libghostty ./agent/sessionbackend/...
-      - name: go test -race -tags libghostty ./agent/sessionbackend/...
+      - name: go vet -tags libghostty ./agent/sessionbackend/... ./agent/tmuxcompat ./cmd/crux-tmux
+        run: PKG_CONFIG_PATH="${LGVT_PREFIX}/lib/pkgconfig" go vet -tags libghostty ./agent/sessionbackend/... ./agent/tmuxcompat ./cmd/crux-tmux
+      - name: go test -race -tags libghostty
         # The shared conformance suite is the contract both backends
         # must pass; with the tag, TestLibghosttySelection runs it
         # against the real libghostty backend instead of skipping.
-        run: PKG_CONFIG_PATH="${LGVT_PREFIX}/lib/pkgconfig" go test -race -count=1 -timeout 10m -tags libghostty ./agent/sessionbackend/...
+        run: PKG_CONFIG_PATH="${LGVT_PREFIX}/lib/pkgconfig" go test -race -count=1 -timeout 10m -tags libghostty ./agent/sessionbackend/... ./agent/tmuxcompat ./cmd/crux-tmux
+      - name: agent Manager on libghostty
+        # The Manager itself, launching and kicking an agent through crux-tmux.
+        # -v and the grep: a skipped test must not pass for a run one.
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          PKG_CONFIG_PATH="${LGVT_PREFIX}/lib/pkgconfig" go build -tags libghostty -o "${RUNNER_TEMP}/bin/crux-tmux" ./cmd/crux-tmux
+          PATH="${RUNNER_TEMP}/bin:${PATH}" go test -race -count=1 -v ./agent -run '^TestManagerOnLibghostty$' | tee "${RUNNER_TEMP}/manager.log"
+          grep -q '^--- PASS: TestManagerOnLibghostty' "${RUNNER_TEMP}/manager.log"
 
   lanes-integration:
     # Mirrors hive's v2-ci.yml "Durable Crux lane and Hive participant
