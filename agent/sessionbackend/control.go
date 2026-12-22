@@ -25,6 +25,8 @@ const (
 	maxRequest = 8 << 20
 	// controlTimeout bounds reading a request and writing its reply.
 	controlTimeout = 10 * time.Second
+	// closeGrace bounds writing a reply once the socket is closing.
+	closeGrace = time.Second
 )
 
 // safeName is pluk's session name rule: the name becomes a file name.
@@ -158,14 +160,14 @@ func (c *Control) accept() {
 		go func() {
 			defer c.wg.Done()
 			defer conn.Close()
-			stop := context.AfterFunc(c.ctx, func() { conn.Close() })
-			defer stop()
 			c.handle(conn)
 		}()
 	}
 }
 
 func (c *Control) handle(conn net.Conn) {
+	stop := context.AfterFunc(c.ctx, func() { conn.Close() })
+	defer func() { stop() }()
 	in := bufio.NewScanner(conn)
 	in.Buffer(make([]byte, 0, 4096), maxRequest)
 	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
@@ -181,9 +183,16 @@ func (c *Control) handle(conn net.Conn) {
 		c.attach(conn, in, req)
 		return
 	}
+	// A request can end the session, and with it this socket. Its sender
+	// still gets the reply.
+	stop()
+	stop = context.AfterFunc(c.ctx, func() { _ = conn.SetDeadline(time.Now().Add(closeGrace)) })
 	text, err := c.do(req)
 	// The operation may have used up the deadline (a blocked write).
 	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
+	if c.ctx.Err() != nil {
+		_ = conn.SetDeadline(time.Now().Add(closeGrace))
+	}
 	c.reply(conn, text, err)
 }
 
