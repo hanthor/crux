@@ -51,13 +51,19 @@ func selected() (string, error) {
 }
 
 // LookPath reports where Program resolves on PATH, or why sessions cannot be
-// started: it is not installed, or BackendEnv has an unknown value.
+// started: the program is not installed ("<program> not found on PATH: ..."),
+// or BackendEnv has an unknown value. The error text is what the health check
+// quotes, so each cause names itself.
 func LookPath() (string, error) {
 	program, err := selected()
 	if err != nil {
 		return "", err
 	}
-	return exec.LookPath(program)
+	path, err := exec.LookPath(program)
+	if err != nil {
+		return "", fmt.Errorf("%s not found on PATH: %w", program, err)
+	}
+	return path, nil
 }
 
 // Command constructs, but does not run, `tmux args...`.
