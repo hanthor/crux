@@ -317,3 +317,35 @@ func TestOutputPipeBacklogIsBounded(t *testing.T) {
 		t.Fatalf("%d bytes queued", queued)
 	}
 }
+
+// endingSession ends while it handles a key, as a shell does on "exit".
+type endingSession struct {
+	Session
+	end func()
+}
+
+func (s endingSession) SendKeys(...string) error { s.end(); return nil }
+func (endingSession) ID() string                 { return "ending" }
+func (endingSession) Exited() bool               { return true }
+func (endingSession) Piped() bool                { return false }
+
+func TestControlAnswersTheRequestThatEndsTheSession(t *testing.T) {
+	dir := shortDir(t)
+	var c *Control
+	closed := make(chan error, 1)
+	s := endingSession{end: func() {
+		go func() { closed <- c.Close() }()
+		<-c.ctx.Done()
+		time.Sleep(20 * time.Millisecond) // a cut connection would be cut by now
+	}}
+	var err error
+	if c, err = ServeControl(s, KindTmux, dir); err != nil {
+		t.Fatal(err)
+	}
+	if r := call(t, dir, "ending", `{"op":"keys","keys":["Enter"]}`); !r.OK || !r.Exited {
+		t.Errorf("reply = %+v", r)
+	}
+	if err := <-closed; err != nil {
+		t.Error(err)
+	}
+}
