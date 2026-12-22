@@ -293,6 +293,40 @@ func TestExitedPane(t *testing.T) {
 	h.waitPane("bye 1")
 }
 
+// A respawn whose command cannot start is a pane that died, not a session
+// that ended: with remain-on-exit the dead pane is kept for a later respawn,
+// without it the session goes, exactly as in tmux.
+func TestRespawnFailure(t *testing.T) {
+	h := newHost(t)
+	h.must("new-session", "-d", "-s", "keeper", "sleep 60")
+	h.must("new-session", "-d", "-s", "hive-a", ";", "set-option", "-t", "hive-a", "remain-on-exit", "on")
+	size := h.show("#{pane_width}x#{pane_height}")
+	// Two words, so the command is exec'd directly and the spawn itself fails.
+	if out, ok := h.tmux("respawn-pane", "-k", "-t", "hive-a", "--", "/no/such/binary", "x"); ok || !strings.Contains(out, "respawn pane failed") {
+		t.Fatalf("respawn of a missing binary: %q (%v)", out, ok)
+	}
+	if out, ok := h.tmux("has-session", "-t", "hive-a"); !ok {
+		t.Fatalf("a failed respawn ended the remain-on-exit session: %s", out)
+	}
+	if got := h.show("#{pane_dead}"); got != "1" {
+		t.Fatalf("pane_dead after the failed respawn = %s, want 1", got)
+	}
+	// The session can still be revived, at the size it had.
+	h.must("respawn-pane", "-k", "-t", "hive-a", "exec sleep 60")
+	if got := h.show("#{pane_dead} #{pane_width}x#{pane_height}"); got != "0 "+size {
+		t.Fatalf("after the revive: %s, want 0 %s", got, size)
+	}
+	h.must("send-keys", "-t", "hive-a", "echo back", "Enter")
+	h.waitPane("back")
+
+	// Without remain-on-exit the session ends, as in tmux.
+	h.must("new-session", "-d", "-s", "hive-b", "sleep 60")
+	if out, ok := h.tmux("respawn-pane", "-k", "-t", "hive-b", "--", "/no/such/binary", "x"); ok || !strings.Contains(out, "respawn pane failed") {
+		t.Fatalf("respawn of a missing binary: %q (%v)", out, ok)
+	}
+	h.eventually("the session to end", func() bool { _, ok := h.tmux("has-session", "-t", "hive-b"); return !ok })
+}
+
 func TestBuffers(t *testing.T) {
 	h := newHost(t)
 	out := filepath.Join(t.TempDir(), "in")

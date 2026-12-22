@@ -55,6 +55,8 @@ type session struct {
 	pane     sessionbackend.Pane
 	control  *sessionbackend.Control
 	dead     bool // exited and kept by remain-on-exit
+	cols     int  // the pane's size at spawn, for a respawn after the pane is gone
+	rows     int
 	view     view // for clients that attach later
 	clients  []*client
 	latest   *client // the client that decides the size
@@ -344,6 +346,7 @@ func (s *Server) spawn(sess *session, cols, rows int) error {
 		return fmt.Errorf("the %s backend cannot host panes", s.backend.Kind())
 	}
 	sess.pane, sess.dead = pane, false
+	sess.cols, sess.rows = cols, rows
 	// Best effort: this is how pluk's own commands find the session. The
 	// run directory may belong to another uid, or the name may be taken.
 	if control, err := sessionbackend.ServeControl(pane, s.backend.Kind(), sessionbackend.PlukRunDir()); err == nil {

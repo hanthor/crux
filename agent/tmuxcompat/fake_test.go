@@ -224,7 +224,18 @@ func (p *fakePane) Hangup() error {
 
 func (p *fakePane) PID() int              { return p.cmd.Process.Pid }
 func (p *fakePane) Done() <-chan struct{} { return p.done }
-func (p *fakePane) ExitStatus() int       { return p.cmd.ProcessState.ExitCode() }
+
+// ExitStatus reads cmd.ProcessState, which is only set once the wait
+// goroutine reaps the process; a pane marked dead before that (a respawn
+// whose spawn failed right after the drop) reports the hangup instead.
+func (p *fakePane) ExitStatus() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.exited {
+		return 129
+	}
+	return p.cmd.ProcessState.ExitCode()
+}
 
 func (p *fakePane) State() (sessionbackend.PaneState, error) {
 	p.mu.Lock()

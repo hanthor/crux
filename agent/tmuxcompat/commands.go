@@ -518,7 +518,10 @@ func (c *call) pipePane(f flags) error {
 	if len(f.args) > 0 {
 		command = f.args[0]
 	}
-	// -o toggles: with a pipe open it only closes that one.
+	// -o toggles, as in tmux: with a pipe already open the command only
+	// closes it and starts nothing. (tmux 3.3a-3.5a close the old pipe
+	// before the -o check, so "only open a new pipe if none is already
+	// open" never keeps an old one running.)
 	if f.has('o') && sess.pane.Piped() {
 		command = ""
 	}
@@ -546,13 +549,27 @@ func (c *call) respawn(f flags) error {
 	}
 	st, err := sess.pane.State()
 	if err != nil {
-		return fmt.Errorf("respawn pane failed: %w", err)
+		if !sess.dead {
+			return fmt.Errorf("respawn pane failed: %w", err)
+		}
+		// The pane is gone — an earlier respawn dropped it and its spawn
+		// failed — but its size was kept.
+		st = sessionbackend.PaneState{Cols: sess.cols, Rows: sess.rows}
 	}
 	// The old pane ends first: its control socket has the name, and two
 	// commands must never run side by side.
 	sess.drop()
 	if err := c.srv.spawn(sess, st.Cols, st.Rows); err != nil {
-		c.srv.destroy(sess, "[exited]")
+		// A command that cannot start is a pane that died, not a reason
+		// to end the session beyond that: with remain-on-exit the dead
+		// pane is kept for a later respawn, without it the session ends —
+		// the two cases tmux keeps a session through.
+		if c.srv.enabled(sess, "remain-on-exit") {
+			sess.dead = true
+			sess.wakeClients()
+		} else {
+			c.srv.destroy(sess, "[exited]")
+		}
 		return fmt.Errorf("respawn pane failed: %w", err)
 	}
 	return nil

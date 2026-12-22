@@ -58,7 +58,9 @@ Crux and Hive use them.
 - Each attached client scrolls on its own. In tmux all clients of a pane share
   one position.
 - `TERM` is `xterm-256color`, and `TMUX` and `TMUX_PANE` are not set.
-- `respawn-pane` drops the scrollback.
+- `respawn-pane` drops the scrollback, and a command that cannot start is an
+  error (`respawn pane failed: ...`) where tmux exits 0; the session survives
+  it only with `remain-on-exit on`, as in tmux.
 - Scrollback is bounded by `history-limit` and by 64 MiB per session.
 - The socket is mode 0600 (tmux: 0660), and `<socket>.lock` stays behind.
 
