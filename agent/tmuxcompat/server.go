@@ -522,8 +522,8 @@ func (s *Server) vars(sess *session, cl *client) lookup {
 
 // title names the session's program.
 func (sess *session) title() string {
-	if comm, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(sess.pane.PID()), "comm")); err == nil {
-		return strings.TrimSpace(string(comm))
+	if name := processName(sess.pane.PID()); name != "" {
+		return name
 	}
 	if len(sess.command) > 0 {
 		word, _, _ := strings.Cut(sess.command[0], " ")

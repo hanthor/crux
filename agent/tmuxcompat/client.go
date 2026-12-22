@@ -27,6 +27,10 @@ const version = "crux (tmux-compatible)"
 // listening socket is descriptor 3 and the client's report pipe 4.
 const serverArg = "__crux-tmux-server"
 
+// newBackend makes the server's backend. It always fails in builds without
+// -tags libghostty; linters see that through a direct call.
+var newBackend = sessionbackend.NewLibghostty
+
 // Main is the crux-tmux program.
 func Main(args []string, stdin *os.File, stdout, stderr io.Writer) int {
 	if len(args) == 2 && args[0] == serverArg {
@@ -41,7 +45,7 @@ func serverMain(path string, stderr io.Writer) int {
 	syscall.CloseOnExec(3)
 	syscall.CloseOnExec(4)
 	report := os.NewFile(4, "report")
-	backend, err := sessionbackend.NewLibghostty()
+	backend, err := newBackend()
 	var ln net.Listener
 	if err == nil {
 		file := os.NewFile(3, path)
