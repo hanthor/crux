@@ -6,12 +6,12 @@
 // boundary: signals, exit code, the version string and the module's own
 // file-based definition loader (crux/defs, selected with --defs / CRUX_DEFS).
 //
-// It builds from the nested module alone:
+// It builds from the repository root:
 //
-//	cd src/crux && GOWORK=off go build ./cmd/crux
+//	go build ./cmd/crux   (or: make build)
 //
-// The root module's cmd/crux is the same host wired to Hive's hive.yaml
-// loader instead; the verbs and flags are identical.
+// (History: Hive's pre-split in-tree copy lived at src/crux; this repository
+// is a single root module and cmd/crux is its only crux binary.)
 package main
 
 import (

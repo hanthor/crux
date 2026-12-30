@@ -1,7 +1,6 @@
 # Makefile for the Crux agent runtime module (github.com/hivecommons/crux).
-# Everything here works from this directory alone, with or without the
-# src/go.work workspace: GOWORK=off is set so the targets prove the module is
-# self-contained (hivecommons/hive#14138).
+# Everything here works from this directory alone: GOWORK=off is set so the
+# targets prove the module is self-contained (hivecommons/hive#14138).
 #
 #   make build   -> bin/crux (version from `git describe`, or VERSION=...)
 #   make test    -> go test ./... (crux/agent runs tmux tests; never run it
