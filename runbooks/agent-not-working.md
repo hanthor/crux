@@ -90,8 +90,9 @@ described in the [log follow gaps signal](signals.md#user-impact-signals).
 
 The watchdog classifies each agent pane. `crux ps` does not print the pane
 class, the busy condition or the start failure class. It shows name, id,
-state, backend, model, uptime, last kick and restart count (`--json` adds
-paused and started_at). Read the pane class from the server log line
+state (with ` (paused)` appended when paused), backend, model, uptime, last
+kick and restart count. `--json` emits the same fields with raw timestamps
+(`started_at`, `last_kick`) and a separate `paused` boolean. Read the pane class from the server log line
 `watchdog: liveness transition` (`agent`, `from`, `to`, `reason`) or from the
 published watchdog condition events. `unknown` is "cannot tell yet": it
 never restarts and never reports healthy.
@@ -114,9 +115,22 @@ relaunching (see "Agent blocked after failed starts" below).
 ### Agent blocked after failed starts
 
 A start that fails is classified into one of six classes. After 3
-consecutive failures of the same class the agent is marked blocked and the
-tick no longer relaunches it. A `kick` to it is refused with
+consecutive failures of the same class the agent is marked blocked
+(`blocked` in the `start_failure` state). A `kick` to a blocked agent is
+refused with
 `it is blocked after repeated failed starts: <reason> (N consecutive failed starts)`.
+The block and the backoff deadline are recorded on the agent, but as of this
+writing the tick does not read them to gate its own relaunch: the only
+enforcement in the code is the `kick` refusal, so a blocked agent may still
+be relaunched by the tick.
+
+Not every class has a production call site yet. Recorded today:
+`credential-rejected` (bob key refused), `credential-missing` (bob and kiro
+with no API key) and `binary-missing` (CLI not found at launch).
+`login-required`, `backend-mismatch` and `no-output` are defined, with
+wording and tests, but nothing in the launch path classifies into them yet,
+so do not expect to see them on a live agent; the Action column is what to do
+if one is reported.
 
 | Start failure class | Meaning | Action |
 | --- | --- | --- |
@@ -127,15 +141,18 @@ tick no longer relaunches it. A `kick` to it is refused with
 | `binary-missing` | The backend's CLI is not on PATH | Install it or fix the server's PATH, then restart |
 | `no-output` | No readiness marker and no diagnosis: not known why it did not start | Read `logs NAME`, then restart |
 
-Relaunch attempts are paced by a backoff ladder of 1m, 5m, 15m, 30m (capped
-at 30m), applied from the first failure. Tune it with
+Each failure records a backoff deadline from a ladder of 1m, 5m, 15m, 30m
+(capped at 30m), applied from the first failure. The ladder is recorded but
+not yet consulted by the relaunch loop (see above). Tune it with
 `HIVE_START_FAILURE_BACKOFF_LADDER` (comma-separated positive Go durations,
 for example `30s,2m,10m`) and the block threshold with
 `HIVE_START_FAILURE_BLOCK_THRESHOLD` (default 3) on the deployment.
 
-To clear it, fix the named cause, then `stop` and `run` the agent. A manual
-restart clears the backoff; waiting does not unblock an agent the automatic
-loop has given up on.
+To clear it, fix the named cause, then `stop` and `run` the agent. The
+explicit relaunch paths (a manual restart, a key save for bob) clear the
+record and the backoff outright. The ladder is capped at 30m so that the
+automatic loop is meant to re-probe after an out-of-band fix, but do not rely
+on that today: restart it yourself.
 
 `watchdog.mode` is `off`, `observe` or `heal`. Only `heal` restarts or
 pauses; `observe` raises conditions and alerts only. If a restart loop is
