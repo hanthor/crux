@@ -352,7 +352,7 @@ whichever comes first, and then keep or drop the pilot on that evidence.
 ## 10. Sources
 
 - Delivery path: `agent/manager_kick.go` in this repository.
-- Agent definition: `AGENT-DEFINITION.md` in
+- Agent definition: `src/AGENT-DEFINITION.md` in
   [hivecommons/hive](https://github.com/hivecommons/hive).
 - Design record: `src/docs/design/crux.md` in hivecommons/hive.
 - Module overview: [`MODULE.md`](MODULE.md).
