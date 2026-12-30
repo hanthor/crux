@@ -235,6 +235,21 @@ counts every one by `reason`.
 | `loopback` | The destination guard refused a plain forward or `CONNECT` to the proxy's own loopback — almost always a client that ignored `NO_PROXY` (agents are handed `NO_PROXY=127.0.0.1,localhost,::1`). It is logged at Debug and is the one destination class not counted in `crux.proxy.blocked.requests` | Fix the client's proxy settings so loopback bypasses the proxy |
 | `denied`, `unspecified` | No more specific code; `unspecified` is also the destination guard refusing an unspecified or unreadable address | Read the refusal text in the log |
 
+Requests can also be forwarded without credentials, so GitHub answers them 401
+and writes fail upstream. Two Warn lines name the cause:
+
+| Log line | Cause | Action |
+| --- | --- | --- |
+| `proxy auth injection enabled but no token source wired — forwarding without credentials` | Misconfiguration: auth injection is on but the proxy was given no per-agent token source | Wire the token source; restarting does not clear it |
+| `proxy auth injection: no hub-held token for identified agent — forwarding without credentials (check the per-agent mint lane)` | The agent is identified but the hub holds no token for it: the per-agent mint lane has not delivered | Expected for a while after every hive restart, because the in-memory registry is empty until the next launch or refresh mint; it clears on its own. If it persists, check the per-agent mint lane |
+
+Each line is written at Warn at most once per agent and cause in a 5-minute
+window; repeats inside the window are Debug. Silence after one Warn does not
+mean recovery, because repeats are invisible at the default
+`CRUX_LOG_LEVEL=warn`. A successful injection re-arms that agent's entries, so
+a later failure logs at Warn at once. To check whether it still fails, run at
+Debug or look at the agent's upstream 401s.
+
 The sandbox read relay refuses separately and is not in that counter. Look for
 `sandbox read relay: refused Job request`, which carries `status`, `reason` and
 running `total_407`, `total_403` and `total_503`, at most once per status every

@@ -167,3 +167,27 @@ func TestRunbookListsEveryStartFailureClass(t *testing.T) {
 		}
 	}
 }
+
+// TestRunbookListsEveryAuthInjectionWarn keeps runbooks/agent-not-working.md
+// complete: the auth-injection WARNs say a request was forwarded without
+// credentials, and an operator needs the cause and the throttle cadence.
+func TestRunbookListsEveryAuthInjectionWarn(t *testing.T) {
+	runbook, err := os.ReadFile(filepath.Join("runbooks", "agent-not-working.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile(filepath.Join("proxy", "github_proxy_policy.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`"(proxy auth injection[^"]*forwarding without credentials[^"]*)"\)`)
+	matches := line.FindAllSubmatch(src, -1)
+	if len(matches) != 2 {
+		t.Fatalf("found %d auth-injection WARNs, want 2; the pattern no longer matches the source", len(matches))
+	}
+	for _, m := range matches {
+		if msg := string(m[1]); !strings.Contains(string(runbook), "`"+msg+"`") {
+			t.Errorf("auth-injection WARN %q is not in runbooks/agent-not-working.md", msg)
+		}
+	}
+}
