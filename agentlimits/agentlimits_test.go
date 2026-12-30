@@ -254,3 +254,41 @@ func TestParsePPID(t *testing.T) {
 		}
 	}
 }
+
+func TestControllerDefaultMounts(t *testing.T) {
+	var c Controller
+	if c.root() != "/sys/fs/cgroup" || c.proc() != "/proc" {
+		t.Fatalf("zero Controller mounts: %q %q", c.root(), c.proc())
+	}
+	c = Controller{Root: "/r", Proc: "/p"}
+	if c.root() != "/r" || c.proc() != "/p" {
+		t.Fatalf("explicit mounts ignored: %q %q", c.root(), c.proc())
+	}
+}
+
+func TestEvacuateErrors(t *testing.T) {
+	var c Controller
+
+	// base is a regular file: creating the leaf directory fails.
+	f := filepath.Join(t.TempDir(), "file")
+	write(t, f, "x")
+	if err := c.evacuate(f); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("mkdir failure: %v", err)
+	}
+
+	// no cgroup.procs to read.
+	if err := c.evacuate(t.TempDir()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("missing cgroup.procs: %v", err)
+	}
+
+	// a failing move is reported with the pid.
+	base := t.TempDir()
+	write(t, filepath.Join(base, "cgroup.procs"), "42\n")
+	orig := movePidFn
+	movePidFn = func(string, int) error { return errors.New("denied") }
+	defer func() { movePidFn = orig }()
+	err := c.evacuate(base)
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "pid 42") {
+		t.Fatalf("move failure: %v", err)
+	}
+}
