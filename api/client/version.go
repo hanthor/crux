@@ -29,6 +29,13 @@ func ModuleVersion() string {
 	if !ok {
 		return ""
 	}
+	return moduleVersionFrom(info)
+}
+
+// moduleVersionFrom is ModuleVersion over a given build info, so the
+// main-module, dependency, replaced-dependency and absent forms are each
+// testable without linking this module into a host.
+func moduleVersionFrom(info *debug.BuildInfo) string {
 	if info.Main.Path == modulePath {
 		return knownVersion(info.Main.Version)
 	}
