@@ -35,6 +35,7 @@ in a row have the same attributes.
 | `crux.agent.kick_queue.wait_time` | Histogram | `agent.role` |
 | `crux.agent.kick_queue.outcomes` | Counter | `agent.role`, `outcome` |
 | `crux.agent.kick.duration` | Histogram | `agent.role`, `outcome` |
+| `crux.agent.shared_pool.evictions` | Counter | `cause` |
 | `crux.runs.outcomes` | Counter | `outcome` |
 | `crux.runs.duration` | Histogram | `outcome` |
 | `crux.runs.signal_append_failures` | Counter | `kind` |
@@ -57,6 +58,7 @@ in a row have the same attributes.
 | `crux.taskmcp.call.duration` | Histogram | `method`, `tool` |
 | `crux.hivecap.policy.refresh` | Counter | `outcome` |
 | `crux.hivecap.inference.routes.pushes` | Counter | `outcome` |
+| `crux.hivecap.knowledge.advise` | Counter | `operation`, `outcome` |
 | `crux.proxy.inference.requests` | Counter | `status_class`, `outcome` |
 | `crux.proxy.inference.duration` | Histogram | `status_class`, `outcome` |
 | `crux.proxy.inference.retries` | Counter | `route`, `status` |
@@ -123,6 +125,19 @@ Attribute domains:
   dropped by an agent restart or by an operator pause or stop while delivery
   was in flight, not a delivery error; `ok` can include a
   deferred kick, not just immediate delivery.
+- Shared pool eviction `cause` is `lease_lost` (the Hub answered that it no
+  longer knows the lease), `renewal_failed` (renewals kept failing past the
+  grace window — during a Hub outage every leased agent is evicted within
+  roughly 80 seconds), `idle` (the pool reclaimed an idle agent's slot, by
+  the watcher's idle path or at the end of a turn), or `operator_stopped`
+  (an operator stop ended the session and returned the lease, counted
+  separately so maintenance does not read as pool churn). Each eviction kills
+  the agent's tmux session and marks the agent stopped; the server log's
+  `shared agent pool evicted CLI session` Info line names the agent and
+  cause, and the archived kick log carries the `shared-pool-eviction` marker.
+  No agent name is an attribute: the log line names it. Only a runtime wired
+  with `crux.WithSharedSessionPool` records these; absence elsewhere is
+  expected, not a gap.
 - Run `outcome` is a contained run's terminal status: `completed`, `failed`,
   `cancelled`, or `unfinished`. `completed` means the command ran to its own
   end — a non-zero exit is still `completed`; `failed` means the runtime
@@ -225,6 +240,17 @@ Attribute domains:
   any other refusal), `not_configured` (hive has no inference route
   capability), or `unavailable` (transport failure or 5xx). One count per
   attempt, retries and the one-minute resync included.
+- Knowledge advise `operation` is `policy` (a background per-agent policy
+  fetch) or `advise` (a per-kick advise call); `outcome` is `ok`,
+  `not_configured` (hive answered that it has no knowledge advise route
+  before any policy was learned — the same nil seam as the policy refresh),
+  or `error` (any other failure, including the route dropped after a policy
+  was learned, and any failed per-kick call). One count per call the adviser
+  actually makes; while the hive does not advertise the route no call is
+  made and the counter stays flat. These, not `crux.callback.requests` with
+  `capability=knowledge_advise`, are the knowledge-advise signal a crux-side
+  operator sees when the calls themselves fail: the callback counter is
+  recorded by the server the failing call never reaches.
 - Inference translator `outcome` is `ok`, `unidentified_caller`, `no_route`,
   or `upstream_error`. Resilience `route` is the configured backend name,
   not the serve route pattern; retry `status` is the upstream HTTP status
@@ -342,6 +368,7 @@ ratios, not SLOs or alert thresholds.
 | Sandbox node faults | `crux.sandbox.job.node_retries` by `fail_reason`, and `crux.sandbox.job.node_breaker.trips`, are event counts, not failure ratios: a retried launch can still succeed. A trip, or a sustained retry rate, points at a sick node; the launcher's Warn lines name it. | [Why is one agent not working?](agent-not-working.md#3-why-is-one-agent-not-working) |
 | Callback failures | `crux.callback.requests` with `status_class=5xx` / all callback requests; inspect `capability` and `code`, and review 4xx refusals separately. Requests that never reach the callback server are not counted. | [Is the hive callback reachable?](agent-not-working.md#2-is-the-hive-callback-reachable) |
 | Stale hive policy | `crux.hivecap.policy.refresh` with `outcome=error` / all refreshes. Sustained `error` means the runtime is enforcing an old snapshot; the `hive_callback_unavailable` condition with key `policy` carries `error` and `snapshot_age`. A steady `not_configured` with no condition is a hive without the policy capability, not an outage. | [Is the hive callback reachable?](agent-not-working.md#2-is-the-hive-callback-reachable) |
+| Knowledge adviser off | `crux.hivecap.knowledge.advise` with `outcome=error` sustained: the mid-task knowledge adviser has failed closed — agents run their kicks without advice while every other signal stays green, because the failing call happens on the crux client and never reaches the hive-side `capability=knowledge_advise` counters. Each failure is also one `Warn` line per agent outage (`hive knowledge advise policy unavailable…`) or per kick (`hive knowledge advise failed…`). A steady `not_configured` is a hive that has not turned the route on, not an outage; while the route is not advertised at all the counter stays flat. | [Is the hive callback reachable?](agent-not-working.md#2-is-the-hive-callback-reachable) |
 | Undelivered inference routes | `crux.hivecap.inference.routes.pushes` with `outcome` in `refused`/`unavailable` / all pushes. A route that has failed for a minute raises `hive_callback_unavailable` with key `inference_routes`, and `/v1/health` carries `failing_routes` and `route_error`. `not_configured` counts include the clears sent for agents that need no route, so read the health field rather than that rate. | [Is the hive callback reachable?](agent-not-working.md#2-is-the-hive-callback-reachable) |
 | Substrate kick failures | `crux.substratebridge.requests` with `status_class=5xx` / all bridge requests, and the same ratio for `crux.substratebroker.requests`; group by `route` and `code`. Review broker `forbidden` and `unprocessable` separately: they are usually writes the broker refused, but a sudden rise in `forbidden` across all routes can mean the egress gateway path is broken. | [Why is one agent not working?](agent-not-working.md#3-why-is-one-agent-not-working) |
 | Gates expiring unanswered | `crux.gates.outcomes` with `status=expired` / all gate outcomes; read with `crux.gates.waiting` and `crux.gates.oldest_wait`. An expiry means a run asked for a person and none answered in time. `crux gate list --status waiting` shows what is waiting now; the server log names each expired gate. | [Why is one agent not working?](agent-not-working.md#3-why-is-one-agent-not-working) |
