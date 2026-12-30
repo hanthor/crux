@@ -141,3 +141,29 @@ func TestRunbookListsEveryUnidentifiedReason(t *testing.T) {
 		}
 	}
 }
+
+// TestRunbookListsEveryStartFailureClass keeps the start-failure table in
+// runbooks/agent-not-working.md complete: the class is the one stable,
+// machine-comparable field of a failed start, so a class with no row leaves
+// an operator reading `start_failure_class` off GET /v1/agents/NAME with no
+// action to take. Classes are declared in process_types.go.
+func TestRunbookListsEveryStartFailureClass(t *testing.T) {
+	runbook, err := os.ReadFile(filepath.Join("runbooks", "agent-not-working.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("process_types.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	constant := regexp.MustCompile(`(?m)^\s*StartFailure\w+\s+StartFailureClass\s*=\s*"([a-z-]+)"`)
+	matches := constant.FindAllSubmatch(src, -1)
+	if len(matches) == 0 {
+		t.Fatal("no start-failure classes found; the pattern no longer matches the sources")
+	}
+	for _, m := range matches {
+		if class := string(m[1]); !strings.Contains(string(runbook), "| `"+class+"` |") {
+			t.Errorf("start failure class %q has no row in the start-failure table of runbooks/agent-not-working.md", class)
+		}
+	}
+}

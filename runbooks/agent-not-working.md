@@ -92,7 +92,8 @@ The watchdog classifies each agent pane. `crux ps` does not print the pane
 class, the busy condition or the start failure class. It shows name, id,
 state (with ` (paused)` appended when paused), backend, model, uptime, last
 kick and restart count. `--json` emits the same fields with raw timestamps
-(`started_at`, `last_kick`) and a separate `paused` boolean. Read the pane class from the server log line
+(`started_at`, `last_kick`) and a separate `paused` boolean. Read the pane
+class from the server log line
 `watchdog: liveness transition` (`agent`, `from`, `to`, `reason`) or from the
 published watchdog condition events. `unknown` is "cannot tell yet": it
 never restarts and never reports healthy.
@@ -100,8 +101,8 @@ never restarts and never reports healthy.
 The busy condition (`busy_condition`) and start failure class
 (`start_failure_class`) are fields of `GET /v1/agents/NAME` on the server.
 `GET /v1/agents/NAME/supervision` returns the full `start_failure` state.
-A state of `failed` in `crux ps` can mean the agent is blocked from
-relaunching (see "Agent blocked after failed starts" below).
+A state of `failed` in `crux ps` can mean the agent is [blocked after
+repeated failed starts](#agent-blocked-after-failed-starts).
 
 | Pane class | Meaning | Action |
 | --- | --- | --- |
@@ -112,17 +113,28 @@ relaunching (see "Agent blocked after failed starts" below).
 | `no-output` | Pane silent past the threshold | Restart; if it repeats, suspect the backend or network |
 | `no-session` | The tmux session is gone | Restart the agent |
 
+`watchdog.mode` is `off`, `observe` or `heal`. Only `heal` restarts or
+pauses; `observe` raises conditions and alerts only. If a restart loop is
+making things worse, set `HIVE_WATCHDOG_PAUSE=1` (also `true`, `yes`, `on`)
+on the deployment: heal drops to observe at the next config resolve, with no
+redeploy. It can only reduce authority and never turns the watchdog on.
+
 ### Agent blocked after failed starts
 
 A start that fails is classified into one of six classes. After 3
 consecutive failures of the same class the agent is marked blocked
-(`blocked` in the `start_failure` state). A `kick` to a blocked agent is
-refused with
+(`blocked` in the `start_failure` state). A `kick` to a blocked agent in
+state `failed` is refused with
 `it is blocked after repeated failed starts: <reason> (N consecutive failed starts)`.
-The block and the backoff deadline are recorded on the agent, but as of this
-writing the tick does not read them to gate its own relaunch: the only
-enforcement in the code is the `kick` refusal, so a blocked agent may still
-be relaunched by the tick.
+That refusal is the block's only enforcement, and it reaches only agents in
+state `failed`: an agent that is still running when it records failures (a
+bob session whose key was refused) keeps accepting kicks — the poller stops
+restarting it instead. Nothing else reads the block or the backoff deadline:
+the crash-restart tick and the watchdog supervise only `running` agents, so
+a failed agent is not relaunched automatically at any count, from the first
+failure on. A bob agent parked for a missing key is the one exception —
+saving a key in the dashboard relaunches it, and that relaunch clears the
+record.
 
 Not every class has a production call site yet. Recorded today:
 `credential-rejected` (bob key refused), `credential-missing` (bob and kiro
@@ -143,22 +155,20 @@ if one is reported.
 
 Each failure records a backoff deadline from a ladder of 1m, 5m, 15m, 30m
 (capped at 30m), applied from the first failure. The ladder is recorded but
-not yet consulted by the relaunch loop (see above). Tune it with
+not yet consulted by any relaunch path (see above). Tune it with
 `HIVE_START_FAILURE_BACKOFF_LADDER` (comma-separated positive Go durations,
 for example `30s,2m,10m`) and the block threshold with
 `HIVE_START_FAILURE_BLOCK_THRESHOLD` (default 3) on the deployment.
 
-To clear it, fix the named cause, then `stop` and `run` the agent. The
-explicit relaunch paths (a manual restart, a key save for bob) clear the
-record and the backoff outright. The ladder is capped at 30m so that the
-automatic loop is meant to re-probe after an out-of-band fix, but do not rely
-on that today: restart it yourself.
-
-`watchdog.mode` is `off`, `observe` or `heal`. Only `heal` restarts or
-pauses; `observe` raises conditions and alerts only. If a restart loop is
-making things worse, set `HIVE_WATCHDOG_PAUSE=1` (also `true`, `yes`, `on`)
-on the deployment: heal drops to observe at the next config resolve, with no
-redeploy. It can only reduce authority and never turns the watchdog on.
+To clear it, fix the named cause, then restart the agent through the restart
+route (`POST /v1/agents/NAME/restart` — the dashboard's restart button):
+that path clears the failure record and the backoff outright. The CLI has no
+`restart` subcommand; `stop` then `run` relaunches the agent but does not
+clear the record, so `start_failure_class`, the count and `blocked` still
+show the old failure on the fields above, and a later failure of the same
+class resumes at the old count. A bob agent parked for a missing key clears
+its record when the key save relaunches it. Waiting clears nothing: no loop
+re-probes a failed agent on its own.
 
 ### An agent's GitHub requests are refused
 
