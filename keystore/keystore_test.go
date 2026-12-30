@@ -3,6 +3,7 @@ package keystore
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -380,5 +381,85 @@ func TestSealActiveOpenActive(t *testing.T) {
 	}
 	if _, _, _, err := OpenActive(ctx, sealed, []byte("b")); !errors.Is(err, ErrAuthentication) {
 		t.Fatalf("wrong aad: %v", err)
+	}
+}
+
+func TestMigrateDirReportsPerFileErrorsAndKeepsGoing(t *testing.T) {
+	dir := t.TempDir()
+	defer SetRewriteRootsForTest(dir)()
+	ctx := context.Background()
+	useProvider(t, newTestProvider(t, testKeyA))
+	good := filepath.Join(dir, "good")
+	bad := filepath.Join(dir, "bad")
+	for _, p := range []string{good, bad} {
+		if err := WriteFile(ctx, p, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A sealed file whose key the active provider no longer holds cannot
+	// converge, and must not stop the sweep.
+	sealed, err := Seal(ctx, newTestProvider(t, testKeyB), []byte("v"), FileAAD(bad))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte(sealed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := MigrateDir(ctx, dir)
+	if err == nil {
+		t.Fatal("MigrateDir swallowed a per-file failure")
+	}
+	if n != 2 {
+		t.Fatalf("visited = %d, want 2 (a failing file still counts and the sweep continues)", n)
+	}
+	// A second failing file is joined into the same error.
+	bad2 := filepath.Join(dir, "bad2")
+	sealed2, _ := Seal(ctx, newTestProvider(t, testKeyB), []byte("v"), FileAAD(bad2))
+	if err := os.WriteFile(bad2, []byte(sealed2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err = MigrateDir(ctx, dir)
+	if n != 3 || err == nil {
+		t.Fatalf("MigrateDir = %d, %v; want 3 visited and an error", n, err)
+	}
+	if u, ok := err.(interface{ Unwrap() []error }); !ok || len(u.Unwrap()) != 2 {
+		t.Fatalf("error %v does not join both failures", err)
+	}
+}
+
+func TestMigrateDirSkipsNonRegularAndHiddenEntries(t *testing.T) {
+	dir := t.TempDir()
+	defer SetRewriteRootsForTest(dir)()
+	ctx := context.Background()
+	useProvider(t, newTestProvider(t, testKeyA))
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".hidden"), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	n, err := MigrateDir(ctx, dir)
+	if n != 0 || err != nil {
+		t.Fatalf("MigrateDir = %d, %v; want every entry skipped", n, err)
+	}
+}
+
+func TestMigrateDirReadDirFailureIsReported(t *testing.T) {
+	dir := t.TempDir()
+	useProvider(t, newTestProvider(t, testKeyA))
+	file := filepath.Join(dir, "notadir")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n, err := MigrateDir(context.Background(), file)
+	if n != 0 || err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("MigrateDir on a non-directory = %d, %v; want a non-NotExist error", n, err)
 	}
 }
